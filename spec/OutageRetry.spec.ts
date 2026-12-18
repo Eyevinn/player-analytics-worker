@@ -96,6 +96,8 @@ describe('Worker during a database outage (#55)', () => {
   afterEach(() => {
     delete process.env.INTERNAL_QUEUE_BATCH_SIZE;
     delete process.env.INTERNAL_QUEUE_MAX_SIZE;
+    delete process.env.WRITE_RETRY_WINDOW_MS;
+    delete process.env.MAX_AGE;
   });
 
   for (const tableKnown of [true, false]) {

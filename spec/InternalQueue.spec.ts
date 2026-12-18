@@ -22,6 +22,15 @@ describe('InternalQueue', () => {
     queue = new InternalQueue(Logger, 'test-queue');
   });
 
+  // Don't leak queue settings into other spec files: with random order, a
+  // leftover INTERNAL_QUEUE_BATCH_SIZE made the Worker batching test flaky.
+  afterEach(() => {
+    delete process.env.INTERNAL_QUEUE_BATCH_SIZE;
+    delete process.env.INTERNAL_QUEUE_MAX_SIZE;
+    delete process.env.INTERNAL_QUEUE_MAX_RETRIES;
+    delete process.env.WRITE_RETRY_WINDOW_MS;
+  });
+
   describe('add()', () => {
     it('should add a message and report correct size', () => {
       const added = queue.add({ id: '1' }, { event: 'playing' }, 'epas_default', 0);
