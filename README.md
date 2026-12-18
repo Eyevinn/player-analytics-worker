@@ -47,8 +47,14 @@ The workers should start polling the SQS queue for messages and writing them to 
 | `DB_PROCESS_INTERVAL` | Interval in ms between database write cycles | `2000` |
 | `STARTUP_JITTER_MS` | Maximum random startup delay in ms to spread out worker starts | `5000` |
 | `SKIP_QUEUE_EXISTS_CHECK` | Skip queue existence validation on startup (`true`/`false`) | `false` |
-| `MAX_AGE` | Maximum age in ms for events before they are discarded | `60000` |
+| `MAX_AGE` | Maximum age in ms for events before they are discarded. Age-based discard **only applies when this is set explicitly**; left unset, an event is never dropped on age alone while its table is missing/unreachable (the worker relies on the retry window instead, since it cannot tell a genuinely-missing table from an unreachable one). | `60000` |
 | `PAUSE_DURATION` | Duration in ms to pause worker after repeated failures | `300000` |
+| `WRITE_RETRY_WINDOW_MS` | How long (from an event's first failed write/table-check) the worker keeps retrying before giving up and counting the event as lost. Survives a database outage up to this long without losing events. | `300000` (5 min) |
+| `WRITE_RETRY_BACKOFF_BASE_MS` | Base delay for the exponential retry backoff (`base`, `2×base`, `4×base`, …). | `1000` |
+| `WRITE_RETRY_BACKOFF_CAP_MS` | Maximum delay between retries (the backoff is capped here). | `30000` |
+| `WRITE_RETRY_BACKOFF_JITTER` | Fraction of the computed delay added as random jitter to avoid synchronised retries (`0` disables jitter). | `0.2` |
+| `INTERNAL_QUEUE_MAX_RETRIES` | Optional hard cap on retry attempts per event. When unset, retries are bounded only by `WRITE_RETRY_WINDOW_MS` (time, not count). When set, this count cap also applies. | unset |
+| `INTERNAL_QUEUE_MAX_SIZE` | Maximum number of events held in the in-memory queue, **including events waiting out a retry backoff**. When full, the worker stops reading from the source queue so unread events stay safely in it. | `1000` |
 
 ### Concurrent Producer/Consumer Architecture
 
@@ -62,6 +68,28 @@ This architecture allows SQS polling and database writes to happen concurrently,
 ### Startup Jitter
 
 When running multiple workers, the `STARTUP_JITTER_MS` setting helps avoid the "thundering herd" problem by adding a random delay (between 0 and the configured value) before each worker starts. This spreads out initial SQS and database connections across workers.
+
+### Database outage resilience
+
+A message is removed from the source queue as soon as it is buffered in the internal
+queue, so the worker is responsible for not losing it. When a database write fails — or a
+table check comes back negative (which, with the current adapter, is indistinguishable from
+the database being unreachable) — the event is retried with exponential backoff
+(`WRITE_RETRY_BACKOFF_BASE_MS` → `WRITE_RETRY_BACKOFF_CAP_MS`, plus
+`WRITE_RETRY_BACKOFF_JITTER`) and is kept for up to `WRITE_RETRY_WINDOW_MS` from its first
+failure. A database outage shorter than that window therefore loses no events, including for
+tables the worker had not yet checked. Events for other tables keep flowing while one table's
+batch waits, and waiting events count towards `INTERNAL_QUEUE_MAX_SIZE` so the worker stops
+reading the source queue (rather than dropping) once the buffer is full. On graceful shutdown
+the worker makes one final write attempt for any waiting events.
+
+Events are only given up on — and counted as lost — when the retry window (or an explicit
+`INTERNAL_QUEUE_MAX_RETRIES`) is exhausted. Each such loss is logged once per batch and table.
+`Worker.getStats()` exposes two cumulative counters:
+
+- `droppedEventCount` — events lost because writes kept failing past the retry window.
+- `discardedEventCount` — events dropped for exceeding an explicitly configured `MAX_AGE`
+  while their table was missing/unreachable.
 
 ## License
 

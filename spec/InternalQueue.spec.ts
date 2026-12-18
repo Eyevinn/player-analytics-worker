@@ -19,8 +19,24 @@ describe('InternalQueue', () => {
     delete process.env.INTERNAL_QUEUE_BATCH_SIZE;
     delete process.env.INTERNAL_QUEUE_MAX_SIZE;
     delete process.env.INTERNAL_QUEUE_MAX_RETRIES;
+    delete process.env.WRITE_RETRY_WINDOW_MS;
+    delete process.env.WRITE_RETRY_BACKOFF_BASE_MS;
+    delete process.env.WRITE_RETRY_BACKOFF_CAP_MS;
+    delete process.env.WRITE_RETRY_BACKOFF_JITTER;
     queue = new InternalQueue(Logger, 'test-queue');
   });
+
+  function failed(event: string, table = 'table', retryCount = 0, extra: any = {}) {
+    return {
+      message: {},
+      event: { event, timestamp: 0 },
+      tableName: table,
+      messageIndex: 0,
+      retryCount,
+      addedAt: 0,
+      ...extra
+    };
+  }
 
   describe('add()', () => {
     it('should add a message and report correct size', () => {
@@ -199,6 +215,132 @@ describe('InternalQueue', () => {
       }
 
       expect(queue.getQueueSize()).toBeLessThanOrEqual(queue.maxQueueSize);
+    });
+  });
+
+  describe('retry policy (time-window + backoff)', () => {
+    it('computeBackoffMs grows exponentially and is capped (jitter=0)', () => {
+      process.env.WRITE_RETRY_BACKOFF_BASE_MS = '1000';
+      process.env.WRITE_RETRY_BACKOFF_CAP_MS = '30000';
+      process.env.WRITE_RETRY_BACKOFF_JITTER = '0';
+      queue = new InternalQueue(Logger, 'test-backoff');
+
+      expect(queue.computeBackoffMs(1)).toBe(1000);
+      expect(queue.computeBackoffMs(2)).toBe(2000);
+      expect(queue.computeBackoffMs(3)).toBe(4000);
+      expect(queue.computeBackoffMs(4)).toBe(8000);
+      // Capped at 30s no matter how many attempts.
+      expect(queue.computeBackoffMs(10)).toBe(30000);
+      expect(queue.computeBackoffMs(100)).toBe(30000);
+    });
+
+    it('computeBackoffMs adds jitter within [0, jitter*delay]', () => {
+      process.env.WRITE_RETRY_BACKOFF_BASE_MS = '1000';
+      process.env.WRITE_RETRY_BACKOFF_JITTER = '0.5';
+      queue = new InternalQueue(Logger, 'test-jitter');
+      for (let i = 0; i < 50; i++) {
+        const d = queue.computeBackoffMs(1);
+        expect(d).toBeGreaterThanOrEqual(1000);
+        expect(d).toBeLessThanOrEqual(1500);
+      }
+    });
+
+    it('splitByReadiness separates due from not-yet-due messages', () => {
+      const now = 10000;
+      const batch = [
+        failed('ready-no-timer'),                               // nextRetryAt undefined => due
+        failed('ready-past', 'table', 1, { nextRetryAt: 9000 }),// due (past)
+        failed('ready-now', 'table', 1, { nextRetryAt: 10000 }),// due (== now)
+        failed('waiting', 'table', 1, { nextRetryAt: 11000 })   // not due
+      ];
+      const { due, notDue } = queue.splitByReadiness(batch, now);
+      expect(due.map(m => m.event.event)).toEqual(['ready-no-timer', 'ready-past', 'ready-now']);
+      expect(notDue.map(m => m.event.event)).toEqual(['waiting']);
+    });
+
+    it('classifyFailures keeps retrying within the window, then drops on time (not count)', () => {
+      process.env.WRITE_RETRY_WINDOW_MS = '300000';
+      process.env.WRITE_RETRY_BACKOFF_BASE_MS = '1000';
+      process.env.WRITE_RETRY_BACKOFF_JITTER = '0';
+      queue = new InternalQueue(Logger, 'test-window');
+
+      const msg = failed('e');
+      // First failure at t=0: records firstFailedAt, schedules a retry.
+      let res = queue.classifyFailures([msg], 0);
+      expect(res.toRetry.length).toBe(1);
+      expect(res.toDrop.length).toBe(0);
+      expect(msg.firstFailedAt).toBe(0);
+      expect(msg.retryCount).toBe(1);
+      expect(msg.nextRetryAt).toBe(1000);
+
+      // Many failures well past the usual 3-retry count but inside the window:
+      // still retried, because give-up is time-based, not count-based.
+      for (let attempt = 2; attempt <= 20; attempt++) {
+        res = queue.classifyFailures([msg], attempt * 1000);
+        expect(res.toRetry.length).toBe(1);
+        expect(res.toDrop.length).toBe(0);
+      }
+
+      // Once the window has elapsed from firstFailedAt, the event is dropped.
+      res = queue.classifyFailures([msg], 300000);
+      expect(res.toRetry.length).toBe(0);
+      expect(res.toDrop.length).toBe(1);
+    });
+
+    it('classifyFailures still honours INTERNAL_QUEUE_MAX_RETRIES when explicitly set', () => {
+      process.env.INTERNAL_QUEUE_MAX_RETRIES = '2';
+      process.env.WRITE_RETRY_WINDOW_MS = '300000';
+      queue = new InternalQueue(Logger, 'test-explicit-cap');
+
+      const msg = failed('e');
+      // Attempt 1 -> retryCount 1 (below cap)
+      expect(queue.classifyFailures([msg], 0).toRetry.length).toBe(1);
+      // Attempt 2 -> retryCount 2 (below cap at entry, incremented to 2)
+      expect(queue.classifyFailures([msg], 10).toRetry.length).toBe(1);
+      // retryCount is now 2 >= cap 2 at entry -> dropped, well inside the window
+      const res = queue.classifyFailures([msg], 20);
+      expect(res.toRetry.length).toBe(0);
+      expect(res.toDrop.length).toBe(1);
+    });
+
+    it('restore puts messages back at the head preserving order, without dropping (capacity-safe)', () => {
+      process.env.INTERNAL_QUEUE_BATCH_SIZE = '10';
+      queue = new InternalQueue(Logger, 'test-restore');
+      queue.maxQueueSize = 3;
+
+      queue.add({}, { event: 'a' }, 'table', 0);
+      queue.add({}, { event: 'b' }, 'table', 1);
+      queue.add({}, { event: 'c' }, 'table', 2);
+      expect(queue.getQueueSize()).toBe(3);
+
+      const batch = queue.getBatch();
+      expect(queue.getQueueSize()).toBe(0);
+
+      // Put the whole batch back — even at full maxQueueSize this must not drop.
+      queue.restore(batch);
+      expect(queue.getQueueSize()).toBe(3);
+
+      const again = queue.getBatch();
+      expect(again.map(m => m.event.event)).toEqual(['a', 'b', 'c']);
+    });
+
+    it('waiting (restored) events count towards the size bound and keep add() blocked', () => {
+      process.env.INTERNAL_QUEUE_BATCH_SIZE = '10';
+      queue = new InternalQueue(Logger, 'test-size-bound');
+      queue.maxQueueSize = 2;
+
+      queue.add({}, { event: 'a' }, 'table', 0);
+      queue.add({}, { event: 'b' }, 'table', 1);
+
+      // Simulate a failed write tick: pull the batch, mark it waiting, restore it.
+      const batch = queue.getBatch();
+      queue.classifyFailures(batch, 0); // sets nextRetryAt on each
+      queue.restore(batch);
+
+      // Still full: waiting events occupy the bound, so no new event can be added.
+      expect(queue.getQueueSize()).toBe(2);
+      expect(queue.hasCapacity(1)).toBe(false);
+      expect(queue.add({}, { event: 'c' }, 'table', 2)).toBe(false);
     });
   });
 
