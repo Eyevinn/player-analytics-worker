@@ -47,7 +47,12 @@ The workers should start polling the SQS queue for messages and writing them to 
 | `DB_PROCESS_INTERVAL` | Interval in ms between database write cycles | `2000` |
 | `STARTUP_JITTER_MS` | Maximum random startup delay in ms to spread out worker starts | `5000` |
 | `SKIP_QUEUE_EXISTS_CHECK` | Skip queue existence validation on startup (`true`/`false`) | `false` |
-| `MAX_AGE` | Maximum age in ms for events before they are discarded | `60000` |
+| `MAX_AGE` | When set, events older than this (ms) are discarded if their table is not found. When not set, those events get the write retry window instead, because an unreachable database also reports the table as missing | not set (`60000` when set without a value) |
+| `WRITE_RETRY_WINDOW_MS` | How long (ms) an event is retried after its first failed write or table check before it is dropped | `300000` |
+| `WRITE_RETRY_BASE_DELAY_MS` | First retry delay (ms); doubles per retry, with +-20% jitter | `1000` |
+| `WRITE_RETRY_MAX_DELAY_MS` | Longest delay (ms) between two retries | `30000` |
+| `INTERNAL_QUEUE_MAX_RETRIES` | Optional: also drop an event after this many retries | not set (time only) |
+| `INTERNAL_QUEUE_MAX_SIZE` | Most events held in memory, including events waiting for a retry and events being written. When full, the worker stops reading and the rest stays in the source queue | `1000` |
 | `PAUSE_DURATION` | Duration in ms to pause worker after repeated failures | `300000` |
 
 ### Concurrent Producer/Consumer Architecture
@@ -58,6 +63,10 @@ Each worker runs two independent concurrent loops:
 - **DB Consumer Loop**: Processes messages from the internal queue and writes them to the database
 
 This architecture allows SQS polling and database writes to happen concurrently, improving throughput. The internal queue acts as a buffer, decoupling the two operations.
+
+### Database outages
+
+When a write or a table check fails, the events wait in memory and are retried after 1 s, 2 s, 4 s ... up to 30 s between attempts, for up to `WRITE_RETRY_WINDOW_MS` (5 minutes) from the first failure. Events for other tables keep flowing meanwhile. Events still failing after the window are dropped, logged once per table with the count, and counted in `getStats().droppedEventCount`. On a graceful shutdown (SIGTERM/SIGINT) held events get one last write attempt.
 
 ### Startup Jitter
 

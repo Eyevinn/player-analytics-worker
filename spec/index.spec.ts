@@ -339,7 +339,10 @@ describe('A Worker', () => {
       },
     };
 
+    // Since #55 MAX_AGE discards for a missing table only when set explicitly.
+    process.env.MAX_AGE = '60000';
     const testWorker = new Worker({ logger: Logger });
+    delete process.env.MAX_AGE;
     // Baseline before any processing: no events discarded yet.
     expect(testWorker.getStats().discardedEventCount).toBe(0);
 

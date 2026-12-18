@@ -1,7 +1,7 @@
 import winston from 'winston';
 import EventDB from './EventDB';
 import Queue from './Queue';
-import InternalQueue from './InternalQueue';
+import InternalQueue, { QueuedMessage } from './InternalQueue';
 import { TABLE_PREFIX } from '@eyevinn/player-analytics-shared';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -49,6 +49,12 @@ export class Worker {
   private allowedDomains: string[] | null;
   private startPromise: Promise<void> | null;
   private discardedEventCount: number;
+  private droppedEventCount: number;
+  // MAX_AGE discards events for a table that is not there only when it is set
+  // explicitly. By default those events get the same retry window as a failed
+  // write, because the adapters report an unreachable database as a missing
+  // table (#55).
+  private maxAgeExplicit: boolean;
 
   constructor(opts: IWorkerOptions) {
     this.logger = opts.logger;
@@ -61,6 +67,7 @@ export class Worker {
     this.db = new EventDB(opts.logger, this.workerId);
     this.internalQueue = new InternalQueue(opts.logger, this.workerId);
     this.maxAge = process.env.MAX_AGE ? parseInt(process.env.MAX_AGE) : 60000;
+    this.maxAgeExplicit = Boolean(process.env.MAX_AGE);
     this.queuePullInterval = this.getEnvWithDeprecation('QUEUE_PULL_INTERVAL', 'SQS_PULL_INTERVAL', 1000);
     this.dbProcessInterval = process.env.DB_PROCESS_INTERVAL ? parseInt(process.env.DB_PROCESS_INTERVAL) : 2000;
     this.isPaused = false;
@@ -86,6 +93,7 @@ export class Worker {
     }
     this.startPromise = null;
     this.discardedEventCount = 0;
+    this.droppedEventCount = 0;
 
     if (this.allowedDomains) {
       this.logger.info(`[${this.workerId}]: Domain filtering enabled. Allowed: ${this.allowedDomains.join(', ')}`);
@@ -93,9 +101,12 @@ export class Worker {
   }
 
   // Cumulative worker metrics surfaced outside the internal logger.
-  getStats(): { discardedEventCount: number } {
+  // discardedEventCount: expired events for a missing table (explicit MAX_AGE).
+  // droppedEventCount: events given up after the write retry window (#55).
+  getStats(): { discardedEventCount: number; droppedEventCount: number } {
     return {
-      discardedEventCount: this.discardedEventCount
+      discardedEventCount: this.discardedEventCount,
+      droppedEventCount: this.droppedEventCount
     };
   }
 
@@ -441,79 +452,131 @@ export class Worker {
     }
   }
 
+  /**
+   * Requeue failed messages with backoff and log/count any given up: one error
+   * line per table, with the count (#55).
+   */
+  private requeueFailed(messages: QueuedMessage[], reason: string, now = Date.now()): void {
+    if (messages.length === 0) return;
+    const { dropped } = this.internalQueue.requeue(messages, now);
+    if (dropped.length === 0) return;
+    this.droppedEventCount += dropped.length;
+    const byTable = this.internalQueue.groupByTable(dropped);
+    for (const [tableName, msgs] of Object.entries(byTable)) {
+      const firstFailedAt = Math.min(...msgs.map(m => m.firstFailedAt ?? now));
+      this.logger.error(`[${this.workerId}]: Dropped ${msgs.length} event(s) for table '${tableName}' after retrying for ${Math.round((now - firstFailedAt) / 1000)}s (${reason}). Total dropped: ${this.droppedEventCount}`);
+    }
+  }
+
+  /**
+   * Write one batch. Every message comes back to the internal queue as written
+   * (complete), discarded (complete) or failed (requeue with backoff); nothing
+   * handed out by getBatch() is lost to an exception.
+   */
+  private async writeBatch(batch: QueuedMessage[], opts: { allowRetry: boolean } = { allowRetry: true }): Promise<void> {
+    const groupedByTable = this.internalQueue.groupByTable(batch);
+    const eventsByTable: { [tableName: string]: any[] } = {};
+    const notReady: QueuedMessage[] = [];
+    let discarded = 0;
+
+    for (const [tableName, queuedMessages] of Object.entries(groupedByTable)) {
+      let tableExists = false;
+      try {
+        tableExists = await this.db.TableExists(tableName);
+      } catch (err) {
+        this.logger.error(`[${this.workerId}]: Table check for '${tableName}' failed: ${err}`);
+      }
+
+      if (tableExists) {
+        eventsByTable[tableName] = queuedMessages.map(qm => qm.event);
+        continue;
+      }
+
+      this.logger.warn(`[${this.workerId}]: No Table named:'${tableName}' was found (or the database could not be reached)`);
+      for (const qm of queuedMessages) {
+        if (this.maxAgeExplicit && Date.now() - qm.event.timestamp > this.maxAge) {
+          this.logger.warn(`[${this.workerId}]: Event has expired. Discarding.`);
+          discarded++;
+          this.discardedEventCount++;
+        } else {
+          notReady.push(qm);
+        }
+      }
+    }
+
+    let successCount = 0;
+    const failedWrites: QueuedMessage[] = [];
+
+    if (Object.keys(eventsByTable).length > 0) {
+      let writeResults: { success: boolean; tableName: string; error?: any }[];
+      try {
+        writeResults = await this.db.batchWriteByTable(eventsByTable);
+      } catch (err) {
+        this.logger.error(`[${this.workerId}]: Batch write failed: ${err}`);
+        writeResults = Object.keys(eventsByTable).map(tableName => ({ success: false, tableName, error: err }));
+      }
+      for (const result of writeResults) {
+        const tableMessages = groupedByTable[result.tableName];
+        if (result.success) {
+          successCount += tableMessages.length;
+        } else {
+          this.logger.error(`[${this.workerId}]: Failed to write to table ${result.tableName}:`, result.error);
+          failedWrites.push(...tableMessages);
+        }
+      }
+    }
+
+    this.internalQueue.complete(successCount + discarded);
+
+    if (opts.allowRetry) {
+      this.requeueFailed(notReady, 'table not available');
+      this.requeueFailed(failedWrites, 'write failed');
+    } else {
+      const lost = [...notReady, ...failedWrites];
+      this.internalQueue.complete(lost.length);
+      if (lost.length > 0) {
+        this.droppedEventCount += lost.length;
+        for (const [tableName, msgs] of Object.entries(this.internalQueue.groupByTable(lost))) {
+          this.logger.error(`[${this.workerId}]: Dropped ${msgs.length} event(s) for table '${tableName}' on shutdown (last write attempt failed). Total dropped: ${this.droppedEventCount}`);
+        }
+      }
+    }
+
+    this.logger.debug(`[${this.workerId}]: Processed batch: ${successCount} successful, ${failedWrites.length} failed, ${discarded} discarded, ${notReady.length} waiting for table (total discarded: ${this.discardedEventCount}, total dropped: ${this.droppedEventCount})`);
+  }
+
   private async processInternalQueue() {
-    if (this.internalQueue.isEmpty()) {
+    if (!this.internalQueue.hasDue()) {
       return;
     }
 
+    let batch: QueuedMessage[] = [];
     try {
-      const batch = this.internalQueue.getBatch();
+      batch = this.internalQueue.getBatch();
       if (batch.length === 0) {
         return;
       }
-
       this.logger.debug(`[${this.workerId}]: Processing batch of ${batch.length} messages from internal queue`);
-
-      const groupedByTable = this.internalQueue.groupByTable(batch);
-      const eventsByTable: { [tableName: string]: any[] } = {};
-      const messagesToDiscard: any[] = [];
-      const messagesToRequeue: any[] = [];
-
-      // Check table existence for each table group
-      for (const [tableName, queuedMessages] of Object.entries(groupedByTable)) {
-        const tableExists: boolean = await this.db.TableExists(tableName);
-
-        if (tableExists) {
-          eventsByTable[tableName] = queuedMessages.map(qm => qm.event);
-        } else {
-          this.logger.warn(`[${this.workerId}]: No Table named:'${tableName}' was found`);
-
-          // Check if events have expired
-          for (const qm of queuedMessages) {
-            if (Date.now() - qm.event.timestamp > this.maxAge) {
-              this.logger.warn(`[${this.workerId}]: Event has expired. Discarding.`);
-              messagesToDiscard.push(qm);
-              this.discardedEventCount++;
-            } else {
-              // Table doesn't exist yet but event hasn't expired - requeue for retry
-              messagesToRequeue.push(qm);
-            }
-          }
-        }
-      }
-
-      let successCount = 0;
-      const failedMessages: any[] = [];
-
-      // Only write to tables that exist
-      if (Object.keys(eventsByTable).length > 0) {
-        const writeResults = await this.db.batchWriteByTable(eventsByTable);
-
-        for (const result of writeResults) {
-          const tableMessages = groupedByTable[result.tableName];
-          if (result.success) {
-            successCount += tableMessages.length;
-          } else {
-            this.logger.error(`[${this.workerId}]: Failed to write to table ${result.tableName}:`, result.error);
-            failedMessages.push(...tableMessages);
-          }
-        }
-      }
-
-      // Requeue messages for tables that don't exist yet (and haven't expired)
-      if (messagesToRequeue.length > 0) {
-        this.internalQueue.requeue(messagesToRequeue);
-        this.logger.debug(`[${this.workerId}]: Requeued ${messagesToRequeue.length} messages for non-existent tables`);
-      }
-
-      if (failedMessages.length > 0) {
-        this.internalQueue.requeue(failedMessages);
-      }
-
-      this.logger.debug(`[${this.workerId}]: Processed batch: ${successCount} successful, ${failedMessages.length} failed, ${messagesToDiscard.length} discarded, ${messagesToRequeue.length} requeued for missing tables (total discarded: ${this.discardedEventCount})`);
-
+      await this.writeBatch(batch);
     } catch (err) {
+      // writeBatch handles its own failures; this is a last resort so a bug
+      // can never leak room or lose the batch silently.
       this.logger.error(`[${this.workerId}]: Error processing internal queue batch: ${err}`);
+      this.requeueFailed(batch, 'unexpected error');
+    }
+  }
+
+  /** On graceful shutdown: one last write attempt for everything held. */
+  private async flushOnStop(): Promise<void> {
+    const pending = this.internalQueue.drainAll();
+    if (pending.length === 0) return;
+    this.logger.info(`[${this.workerId}]: Final write attempt for ${pending.length} held event(s)`);
+    try {
+      await this.writeBatch(pending, { allowRetry: false });
+    } catch (err) {
+      this.internalQueue.complete(pending.length);
+      this.droppedEventCount += pending.length;
+      this.logger.error(`[${this.workerId}]: Final write attempt failed, dropped ${pending.length} event(s): ${err}`);
     }
   }
 
@@ -657,5 +720,6 @@ export class Worker {
     if (this.startPromise) {
       await this.startPromise;
     }
+    await this.flushOnStop();
   }
 }
