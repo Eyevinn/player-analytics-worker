@@ -189,4 +189,28 @@ describe('Worker during a database outage (#55)', () => {
     expect(sim.worker.getStats().discardedEventCount).toBe(5);
     delete process.env.MAX_AGE;
   });
+
+  it('does not let events for a table that never exists fill the queue while the database is up', async () => {
+    // 'ghost' is missing for good (the check answers false) while 'a' writes fine.
+    process.env.INTERNAL_QUEUE_MAX_SIZE = '200';
+    const sim = makeSim({ downFrom: 0, downFor: 0, tableKnown: true });
+    sim.worker.db.DBAdapter.tableExists = async (name: string) => name !== 'epas_ghost';
+    await sim.run(600, { rate: 20, tables: ['a', 'ghost'] });
+    const iq = sim.worker.internalQueue;
+    // Held ghost events are bounded by 3 tries (about 7 s at 10/s), not the 5-minute window.
+    expect(iq.getQueueSize() + iq.getInFlightCount()).toBeLessThan(150);
+    expect(sim.worker.getStats().discardedEventCount).toBeGreaterThan(5800);
+    expect(sim.written['epas_a']).toBeGreaterThanOrEqual(5990);
+  });
+
+  it('loses no event for a table not checked yet when the outage starts right after successful writes', async () => {
+    // 'a' is known and writing fine; 'c' is new. The database goes down at 10 s.
+    const sim = makeSim({ downFrom: 10, downFor: 90, tableKnown: true });
+    await sim.run(9, { rate: 20, tables: ['a'] });
+    await sim.run(100, { rate: 20, tables: ['a', 'c'] });
+    await sim.run(400, { rate: 0 });
+    expect(total(sim.written)).toBe(sim.sent);
+    expect(sim.worker.getStats().discardedEventCount).toBe(0);
+    expect(sim.worker.getStats().droppedEventCount).toBe(0);
+  });
 });

@@ -50,11 +50,16 @@ export class Worker {
   private startPromise: Promise<void> | null;
   private discardedEventCount: number;
   private droppedEventCount: number;
-  // MAX_AGE discards events for a table that is not there only when it is set
-  // explicitly. By default those events get the same retry window as a failed
-  // write, because the adapters report an unreachable database as a missing
-  // table (#55).
+  // Events for a table that is not found are discarded after MAX_AGE when it is
+  // set explicitly. Otherwise they get the full retry window, because the
+  // adapters report an unreachable database as a missing table (#55) — unless
+  // another write has succeeded since the event's own first failure: then the
+  // database is up, the table really is missing, and the pre-#55 limits apply
+  // (MAX_AGE, or 3 tries). This keeps events for tables that will never exist
+  // from filling the internal queue while the database is up.
   private maxAgeExplicit: boolean;
+  private lastWriteSuccessAt: number;
+  private static readonly MISSING_TABLE_MAX_TRIES = 3;
 
   constructor(opts: IWorkerOptions) {
     this.logger = opts.logger;
@@ -68,6 +73,7 @@ export class Worker {
     this.internalQueue = new InternalQueue(opts.logger, this.workerId);
     this.maxAge = process.env.MAX_AGE ? parseInt(process.env.MAX_AGE) : 60000;
     this.maxAgeExplicit = Boolean(process.env.MAX_AGE);
+    this.lastWriteSuccessAt = 0;
     this.queuePullInterval = this.getEnvWithDeprecation('QUEUE_PULL_INTERVAL', 'SQS_PULL_INTERVAL', 1000);
     this.dbProcessInterval = process.env.DB_PROCESS_INTERVAL ? parseInt(process.env.DB_PROCESS_INTERVAL) : 2000;
     this.isPaused = false;
@@ -494,7 +500,10 @@ export class Worker {
 
       this.logger.warn(`[${this.workerId}]: No Table named:'${tableName}' was found (or the database could not be reached)`);
       for (const qm of queuedMessages) {
-        if (this.maxAgeExplicit && Date.now() - qm.event.timestamp > this.maxAge) {
+        const dbUpSinceFailure = qm.firstFailedAt !== undefined && this.lastWriteSuccessAt > qm.firstFailedAt;
+        const expired = Date.now() - qm.event.timestamp > this.maxAge;
+        const triedEnough = dbUpSinceFailure && qm.retryCount >= Worker.MISSING_TABLE_MAX_TRIES;
+        if (((this.maxAgeExplicit || dbUpSinceFailure) && expired) || triedEnough) {
           this.logger.warn(`[${this.workerId}]: Event has expired. Discarding.`);
           discarded++;
           this.discardedEventCount++;
@@ -519,6 +528,7 @@ export class Worker {
         const tableMessages = groupedByTable[result.tableName];
         if (result.success) {
           successCount += tableMessages.length;
+          this.lastWriteSuccessAt = Date.now();
         } else {
           this.logger.error(`[${this.workerId}]: Failed to write to table ${result.tableName}:`, result.error);
           failedWrites.push(...tableMessages);
