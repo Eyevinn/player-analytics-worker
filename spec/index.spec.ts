@@ -110,7 +110,20 @@ describe('A Worker', () => {
     delete process.env.QUEUE_TYPE;
     delete process.env.AWS_REGION;
     delete process.env.DB_TYPE;
+    delete process.env.MAX_AGE;
+    delete process.env.WRITE_RETRY_WINDOW_MS;
+    delete process.env.WRITE_RETRY_BACKOFF_BASE_MS;
+    delete process.env.WRITE_RETRY_BACKOFF_CAP_MS;
+    delete process.env.WRITE_RETRY_BACKOFF_JITTER;
+    delete process.env.INTERNAL_QUEUE_MAX_SIZE;
+    delete process.env.INTERNAL_QUEUE_MAX_RETRIES;
   });
+
+  function hasEventLossLog(spy: jasmine.Spy): boolean {
+    return spy.calls.allArgs().some((args) =>
+      args.some((a) => typeof a === 'string' && a.includes('EVENT LOSS'))
+    );
+  }
 
   it('should not have the same workerId as an other Worker', async () => {
     const workerA = new Worker({ logger: Logger });
@@ -324,7 +337,12 @@ describe('A Worker', () => {
     expect(spyRemoveBatch).toHaveBeenCalled();
   });
 
-  it('should increment the discarded event counter and surface it via getStats when events expire', async () => {
+  it('should increment the discarded event counter and surface it via getStats when events expire (MAX_AGE set explicitly)', async () => {
+    // Age-based discard now only applies when MAX_AGE is set explicitly — the
+    // worker otherwise relies on the retry window rather than discarding events
+    // whose table merely looks missing (it cannot tell missing from unreachable).
+    process.env.MAX_AGE = '60000';
+
     const itemReply: AwsError = {
       Type: 'Sender',
       Code: 'ResourceNotFoundException',
@@ -354,6 +372,8 @@ describe('A Worker', () => {
     await testWorker.startAsync();
 
     expect(testWorker.getStats().discardedEventCount).toBeGreaterThan(0);
+
+    delete process.env.MAX_AGE;
   });
 
   it('should remove messages from SQS immediately after adding to internal queue, even if DB write fails', async () => {
@@ -729,5 +749,160 @@ describe('A Worker', () => {
     expect(spyWrite).toHaveBeenCalled();
 
     delete process.env.ALLOWED_DOMAINS;
+  });
+
+  it('retains events across a transient DB outage and loses none once the DB recovers', async () => {
+    // Backoff tiny + jitter off so every consumer tick is "due"; window long so
+    // nothing expires during the short test outage.
+    process.env.WRITE_RETRY_WINDOW_MS = '300000';
+    process.env.WRITE_RETRY_BACKOFF_BASE_MS = '1';
+    process.env.WRITE_RETRY_BACKOFF_JITTER = '0';
+
+    const spyWrite = spyOn(EventDB.prototype, 'writeMultiple').and.callThrough();
+    spyOn(EventDB.prototype, 'TableExists').and.callThrough();
+
+    // Known/active table, but the write itself is "down" for the first few
+    // attempts (ClickHouse unreachable), then recovers.
+    let putItemCalls = 0;
+    ddbMock.on(DescribeTableCommand).resolves(describeTableReply);
+    ddbMock.on(PutItemCommand).callsFake(() => {
+      putItemCalls++;
+      if (putItemCalls <= 3) {
+        throw new Error('ECONNREFUSED: ClickHouse unreachable');
+      }
+      return putItemReply;
+    });
+    sqsMock.on(ReceiveMessageCommand).callsFake(() => receiveMsgReply[1]);
+    sqsMock.on(DeleteMessageCommand).resolves(deleteMsgReply);
+
+    const testWorker = new Worker({ logger: Logger });
+    testWorker.setTestIntervals(50, 100);
+    testWorker.setLoopIterations(10);
+    await testWorker.startAsync();
+
+    // The write surface was exercised and eventually succeeded...
+    expect(spyWrite).toHaveBeenCalled();
+    expect(putItemCalls).toBeGreaterThan(3);
+    // ...and nothing was given up on: no drops, no age-discards.
+    expect(testWorker.getStats().droppedEventCount).toBe(0);
+    expect(testWorker.getStats().discardedEventCount).toBe(0);
+  });
+
+  it('retains events for a not-yet-checked/unreachable table within the window instead of discarding by age', async () => {
+    // Default MAX_AGE (not explicit) + old-timestamp events + a table that looks
+    // missing. Previously these would be discarded immediately by age; now they
+    // are retried within the window and must NOT be dropped or discarded.
+    process.env.WRITE_RETRY_WINDOW_MS = '300000';
+    process.env.WRITE_RETRY_BACKOFF_BASE_MS = '1';
+    process.env.WRITE_RETRY_BACKOFF_JITTER = '0';
+
+    const itemReply: AwsError = {
+      Type: 'Sender',
+      Code: 'ResourceNotFoundException',
+      name: 'ResourceNotFoundException',
+      message: 'Requested resource not found',
+      $fault: 'client',
+      $metadata: { httpStatusCode: 400, requestId: 'x', attempts: 1, totalRetryDelay: 0 },
+    };
+
+    spyOn(EventDB.prototype, 'TableExists').and.callThrough();
+    sqsMock.on(ReceiveMessageCommand).callsFake(() => receiveMsgReply[1]); // timestamp 0 (old)
+    sqsMock.on(DeleteMessageCommand).resolves(deleteMsgReply);
+    ddbMock.on(DescribeTableCommand).rejects(itemReply);
+
+    const testWorker = new Worker({ logger: Logger });
+    testWorker.setTestIntervals(50, 100);
+    testWorker.setLoopIterations(6);
+    await testWorker.startAsync();
+
+    // No explicit MAX_AGE => no age discard; within window => no drop.
+    expect(testWorker.getStats().discardedEventCount).toBe(0);
+    expect(testWorker.getStats().droppedEventCount).toBe(0);
+  });
+
+  it('drops events into droppedEventCount and logs once per batch+table when the outage outlasts the window', async () => {
+    // Window of 1ms: after the first failed attempt a second attempt is already
+    // past the window, so the event is given up on and counted as lost.
+    process.env.WRITE_RETRY_WINDOW_MS = '1';
+    process.env.WRITE_RETRY_BACKOFF_BASE_MS = '1';
+    process.env.WRITE_RETRY_BACKOFF_JITTER = '0';
+
+    const spyError = spyOn(Logger, 'error').and.callThrough();
+    spyOn(EventDB.prototype, 'TableExists').and.callThrough();
+
+    // Table exists/active but writes never succeed (persistent outage).
+    ddbMock.on(DescribeTableCommand).resolves(describeTableReply);
+    ddbMock.on(PutItemCommand).callsFake(() => {
+      throw new Error('ECONNREFUSED: ClickHouse unreachable');
+    });
+    sqsMock.on(ReceiveMessageCommand).callsFake(() => receiveMsgReply[1]);
+    sqsMock.on(DeleteMessageCommand).resolves(deleteMsgReply);
+
+    const testWorker = new Worker({ logger: Logger });
+    testWorker.setTestIntervals(50, 100);
+    testWorker.setLoopIterations(10);
+    await testWorker.startAsync();
+
+    expect(testWorker.getStats().droppedEventCount).toBeGreaterThan(0);
+    expect(hasEventLossLog(spyError)).toBe(true);
+  });
+
+  it('does not lose events when the internal queue is full at the start of an outage', async () => {
+    // Internal queue capped at 1: once full the producer stops reading, so the
+    // rest stay safe in SQS. The single in-flight event is retried through the
+    // outage and must not be dropped.
+    process.env.INTERNAL_QUEUE_MAX_SIZE = '1';
+    process.env.WRITE_RETRY_WINDOW_MS = '300000';
+    process.env.WRITE_RETRY_BACKOFF_BASE_MS = '1';
+    process.env.WRITE_RETRY_BACKOFF_JITTER = '0';
+
+    let putItemCalls = 0;
+    ddbMock.on(DescribeTableCommand).resolves(describeTableReply);
+    ddbMock.on(PutItemCommand).callsFake(() => {
+      putItemCalls++;
+      if (putItemCalls <= 3) {
+        throw new Error('ECONNREFUSED: ClickHouse unreachable');
+      }
+      return putItemReply;
+    });
+    sqsMock.on(ReceiveMessageCommand).callsFake(() => receiveMsgReply[1]);
+    sqsMock.on(DeleteMessageCommand).resolves(deleteMsgReply);
+
+    const testWorker = new Worker({ logger: Logger });
+    testWorker.setTestIntervals(50, 100);
+    testWorker.setLoopIterations(12);
+    await testWorker.startAsync();
+
+    expect(testWorker.getStats().droppedEventCount).toBe(0);
+    expect(testWorker.getStats().discardedEventCount).toBe(0);
+  });
+
+  it('makes one last write attempt for waiting events on graceful shutdown, counting+logging any that still fail', async () => {
+    const spyError = spyOn(Logger, 'error').and.callThrough();
+
+    // Table unreachable so the final attempt fails and the event is lost.
+    const itemReply: AwsError = {
+      Type: 'Sender',
+      Code: 'ResourceNotFoundException',
+      name: 'ResourceNotFoundException',
+      message: 'Requested resource not found',
+      $fault: 'client',
+      $metadata: { httpStatusCode: 400, requestId: 'x', attempts: 1, totalRetryDelay: 0 },
+    };
+    ddbMock.on(DescribeTableCommand).rejects(itemReply);
+
+    const testWorker = new Worker({ logger: Logger });
+    // Seed a waiting event directly into the internal queue, then shut down.
+    testWorker.internalQueue.add(
+      { ReceiptHandle: 'r', MessageId: 'm' },
+      { event: 'playing', timestamp: Date.now() },
+      'epas_mock.tenant.one',
+      0
+    );
+
+    await testWorker.stop();
+
+    expect(testWorker.getStats().droppedEventCount).toBe(1);
+    expect(hasEventLossLog(spyError)).toBe(true);
   });
 });
